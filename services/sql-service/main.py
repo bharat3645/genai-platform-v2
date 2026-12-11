@@ -145,6 +145,26 @@ BLOCKED_PATTERNS = re.compile(
 )
 
 
+MAX_ROWS = 1000
+STATEMENT_TIMEOUT_MS = int(os.environ.get("SQL_STATEMENT_TIMEOUT_MS", "10000"))
+
+
+def enforce_outer_limit(statement: Any) -> tuple[str, str | None]:
+    """Return postgres SQL whose outermost LIMIT is a literal <= MAX_ROWS."""
+    from sqlglot import exp
+
+    limit = statement.args.get("limit")
+    current = None
+    if limit is not None:
+        value = limit.expression
+        if isinstance(value, exp.Literal) and value.is_int:
+            current = int(value.this)
+    if current is not None and current <= MAX_ROWS:
+        return statement.sql(dialect="postgres"), None
+    note = "LIMIT 1000 injected" if limit is None else "Limit capped to 1000"
+    return statement.limit(MAX_ROWS).sql(dialect="postgres"), note
+
+
 def validate_sql_safety(sql: str) -> dict[str, Any]:
     """
     Triple-layer SQL safety validation:
@@ -157,15 +177,21 @@ def validate_sql_safety(sql: str) -> dict[str, Any]:
     # ── Layer 1: AST Parse ─────────────────
     try:
         import sqlglot
-        parsed = sqlglot.parse(sql)
+        parsed = [s for s in sqlglot.parse(sql, read="postgres") if s is not None]
         if not parsed:
             result["safe"] = False
             result["layers"]["ast"] = {"passed": False, "reason": "Failed to parse SQL"}
             return result
 
+        if len(parsed) != 1:
+            result["safe"] = False
+            result["layers"]["ast"] = {
+                "passed": False,
+                "reason": f"Exactly one statement allowed, got {len(parsed)}",
+            }
+            return result
+
         for statement in parsed:
-            if statement is None:
-                continue
             stmt_type = type(statement).__name__
             if stmt_type != "Select":
                 result["safe"] = False
@@ -193,20 +219,11 @@ def validate_sql_safety(sql: str) -> dict[str, Any]:
     result["layers"]["regex"] = {"passed": True}
 
     # ── Layer 3: LIMIT Enforcement ──────────────
-    has_limit = re.search(r"\bLIMIT\s+(\d+)\b", sql, re.IGNORECASE)
-    if has_limit:
-        limit_val = int(has_limit.group(1))
-        if limit_val > 1000:
-            # Replace with LIMIT 1000
-            result["modified_sql"] = re.sub(
-                r"\bLIMIT\s+\d+\b", "LIMIT 1000", sql, flags=re.IGNORECASE
-            )
-            result["layers"]["limit"] = {"passed": True, "note": "Limit capped to 1000"}
-        else:
-            result["layers"]["limit"] = {"passed": True}
-    else:
-        result["modified_sql"] = sql.rstrip().rstrip(";") + " LIMIT 1000"
-        result["layers"]["limit"] = {"passed": True, "note": "LIMIT 1000 injected"}
+    # Read the LIMIT from the outermost SELECT in the AST. A regex over the
+    # raw text was satisfied by a LIMIT inside a subquery or a string
+    # literal, which left the outer query unbounded.
+    result["modified_sql"], note = enforce_outer_limit(parsed[0])
+    result["layers"]["limit"] = {"passed": True, **({"note": note} if note else {})}
 
     return result
 
@@ -284,6 +301,9 @@ async def execute_sql(req: SQLExecuteRequest):
         async with db_pool.acquire() as conn:
             # Use a read-only transaction for extra safety
             async with conn.transaction(readonly=True):
+                # Bound runtime too: a SELECT such as pg_sleep() passes every
+                # layer above and would otherwise hold a pooled connection.
+                await conn.execute(f"SET LOCAL statement_timeout = {STATEMENT_TIMEOUT_MS}")
                 rows = await conn.fetch(safety["modified_sql"])
 
             if not rows:
