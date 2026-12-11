@@ -29,3 +29,37 @@ jobs:
 
       - name: Build
         run: npm run build
+
+  services:
+    # Each FastAPI service in its own environment, as its Dockerfile builds it
+    # (python:3.11, shared/ next to main.py). Import must succeed and the app
+    # must expose routes; tests/ runs where a service has one. No database,
+    # vector store or LLM is needed for these checks.
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [api-gateway, ats-agent-service, pdf-rag-service, research-service, sql-service]
+    defaults:
+      run:
+        working-directory: services/${{ matrix.service }}
+    env:
+      PYTHONPATH: ${{ github.workspace }}/services
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: services/${{ matrix.service }}/requirements.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt pytest
+
+      - name: Import the app
+        run: python -c "import main; n = len(main.app.routes); assert n > 0; print(f'{n} routes')"
+
+      - name: Tests
+        run: |
+          if [ -d tests ]; then python -m pytest -q tests; else echo "no tests/ yet"; fi

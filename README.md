@@ -1,5 +1,7 @@
 # GenAI Platform
 
+[![CI](https://github.com/bharat3645/genai-platform-v2/actions/workflows/ci.yml/badge.svg)](https://github.com/bharat3645/genai-platform-v2/actions/workflows/ci.yml)
+
 A microservices-based GenAI platform that combines five modules — multi-PDF chat with GraphRAG, ATS resume analysis, an autonomous research assistant, natural-language-to-SQL, and a standalone knowledge-graph engine — behind a single FastAPI API gateway, with a React/TypeScript frontend.
 
 This is **not** a Supabase app. The frontend talks to a self-hosted API gateway (`http://localhost:8000` by default) that proxies to five independent FastAPI microservices backed by PostgreSQL, Qdrant, Neo4j, Redis, and Ollama.
